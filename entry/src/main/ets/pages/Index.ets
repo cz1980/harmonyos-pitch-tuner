@@ -19,64 +19,52 @@ import { MicCapturer } from '../service/MicCapturer';
 import { ensureMicPermission } from '../service/PermissionHelper';
 import { PitchAnalyzer } from '../service/PitchAnalyzer';
 import {
+  DIAL_NAMES,
   PitchReading,
-  accuracyLabel,
-  formatCents,
   frequencyToMidi,
-  isNaturalNote,
-  midiToNoteName,
+  noteAccidental,
+  noteLetter,
+  noteOctave,
   readingFromMidi,
+  verdictLabel,
   BOTTOM_MIDI,
-  DEFAULT_VIEW_TOP,
   FRAME_SIZE,
   HOP_SIZE,
   MAX_QUEUE,
-  TOP_MIDI,
-  VIEW_ROWS,
-  WINDOW_MS
+  TOP_MIDI
 } from '../model/PitchTypes';
 
 const DOMAIN: number = 0x0100;
 const TAG: string = 'PitchPage';
 
 // ------------------------------------------------------------------ 配色
-// 取自参考原型实测像素值，保证与原型一致的深色卷帘观感。
-const COLOR_PAGE: string = '#000000';
-const COLOR_PANEL: string = '#1D2025';
-const COLOR_ROW_NATURAL: string = '#2E3339';
-const COLOR_ROW_SHARP: string = '#222A2C';
-const COLOR_CHIP_BG: string = '#BFC8D1';
-const COLOR_CHIP_TEXT: string = '#0F1216';
-const COLOR_BAND: string = '#D57D01';
-const COLOR_CURVE: string = '#FFF6E3';
-const COLOR_PLAYHEAD: string = '#C7CFD7';
-const COLOR_TRACK: string = '#3B4149';
-const COLOR_TEXT_DIM: string = '#8A939C';
-const COLOR_ACCENT: string = '#D57D01';
+const C_INK: string = '#2B2A28';
+const C_COPPER: string = '#B1733F';
+const C_GOLD: string = '#E7B21F';
+const C_GOLD_DEEP: string = '#D2A015';
+const C_RED: string = '#E9402A';
+const C_BLUE: string = '#2A4ED8';
+const C_GREEN: string = '#3E9E4C';
+const C_TICK: string = '#3C3C3C';
+const C_DIAL_CENTER: string = '#FFFFFF';
+const C_DIAL_EDGE: string = '#F0EBE4';
+const C_DIAL_LINE: string = '#E1D9CE';
+const C_BAND: string = '#414141';
+const C_BAND_TEXT: string = '#EFEFEF';
+const C_METER_IDLE: string = '#CEC6BA';
 
-/** 播放头位置占绘图区宽度比例，右侧留出少量「未来」区域，与原型一致。 */
-const PLAYHEAD_RATIO: number = 0.865;
-/** 音高进入距上下边缘 EDGE_ROWS 行内才触发视口平移。 */
-const EDGE_ROWS: number = 2;
-/** 触发后把当前音放到距该边缘 FOLLOW_ROWS 行处，差值即回滞，避免来回抖动。 */
-const FOLLOW_ROWS: number = 4;
-/** 平滑系数：曲线跟随原始音高的比例。 */
-const SMOOTH_ALPHA: number = 0.42;
+// ------------------------------------------------------------------ 调音盘几何
+/** 每个半音对应的圆心角（度），C 在正上方、顺时针排列。 */
+const STEP_DEG: number = 30;
+/** 八度弧带：只标 0~6 共 7 格，以正下方 90° 为中心左右对称展开。 */
+const BAND_CELLS: number = 7;
+const BAND_CELL_DEG: number = 19;
+const BAND_CENTER_DEG: number = 90;
 
-/** 曲线上的一个采样点；valid=false 表示该时刻无有效音高，曲线在此断开。 */
-class CurvePoint {
-  public time: number = 0;
-  public midi: number = 0;
-  public noteMidi: number = 0;
-  public valid: boolean = false;
-}
-
-/** 橘色参考块：某个目标标准音持续的一段时间。 */
-class Band {
-  public noteMidi: number = 0;
-  public startTime: number = 0;
-  public endTime: number = 0;
-}
+/** 电平条格数。 */
+const METER_BARS: number = 14;
+/** 顶部区块高度（vp）。 */
+const HEADER_H: number = 186;
 
 /** 识别状态机：空闲 / 申请授权中 / 识别中 / 停止中。 */
 enum RecogPhase {
@@ -86,45 +74,45 @@ enum RecogPhase {
   STOPPING = 3
 }
 
+/** 音准档位，用于右边缘状态条与评语颜色。 */
+enum Accent {
+  NONE = 0,
+  IN_TUNE = 1,
+  SHARP = 2,
+  FLAT = 3
+}
+
 @Entry
 @Component
 struct Index {
-  @State noteLabel: string = '--';
-  @State centsLabel: string = '--';
-  @State accuracyText: string = '--';
-  @State statusText: string = '未开始';
+  @State letter: string = '';
+  @State accidental: string = '';
+  @State octaveText: string = '';
+  @State verdict: string = '点开始，随后唱一个音';
+  @State accent: Accent = Accent.NONE;
   @State isRecording: boolean = false;
-  @State pointerRatio: number = 0.5;
-  /** 视口顶部对应的 MIDI 值（y=0 处的音高），随演唱音高平滑下移。 */
-  @State viewTop: number = DEFAULT_VIEW_TOP;
-  @State chartWidth: number = 0;
-  @State chartHeight: number = 0;
-  @State trackWidth: number = 0;
+  @State levelStep: number = 0;
+  @State dialWidth: number = 0;
+  @State dialHeight: number = 0;
   @StorageProp('appForeground') @Watch('handleForegroundChange') appForeground: boolean = true;
 
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private canvasReady: boolean = false;
   private analyzer: PitchAnalyzer = new PitchAnalyzer();
   private mic: MicCapturer = new MicCapturer();
-  private points: CurvePoint[] = [];
   private pcmQueue: number[] = [];
   private recentMidi: number[] = [];
   private phase: RecogPhase = RecogPhase.IDLE;
-  private targetMidi: number = 69;
-  private viewTarget: number = DEFAULT_VIEW_TOP;
-  /** 手势拖动开始时的视口顶部，避免累计位移换算漂移。 */
-  private dragBaseTop: number = DEFAULT_VIEW_TOP;
-  /** 用户手动定位视口后，暂停自动跟随，直到音高跑出画面或重新开始识别。 */
-  private manualHold: boolean = false;
-  private frozenTime: number = 0;
-  private lastActiveMs: number = 0;
   private timerId: number = -1;
   private needsRedraw: boolean = true;
   private smoothed: number = 0;
   private hasSmoothed: boolean = false;
+  private hasPitch: boolean = false;
+  private needleDeg: number = 0;
+  private level: number = 0;
+  private meterIndexes: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 
   aboutToAppear(): void {
-    this.frozenTime = Date.now();
     this.timerId = setInterval(() => {
       this.onTick();
     }, 50);
@@ -149,23 +137,22 @@ struct Index {
       return;
     }
     this.phase = RecogPhase.REQUESTING;
-    this.statusText = '请求麦克风权限';
+    this.verdict = '请求麦克风权限';
 
     const hostContext = this.getUIContext().getHostContext();
     if (hostContext === undefined) {
       this.phase = RecogPhase.IDLE;
-      this.statusText = '需要麦克风权限';
+      this.verdict = '需要麦克风权限';
       return;
     }
     const granted: boolean = await ensureMicPermission(hostContext as common.UIAbilityContext);
     if (!granted) {
       this.phase = RecogPhase.IDLE;
-      this.statusText = '需要麦克风权限';
+      this.verdict = '需要麦克风权限';
       hilog.info(DOMAIN, TAG, '%{public}s', 'mic permission denied');
       return;
     }
     if (this.phase !== RecogPhase.REQUESTING) {
-      // 等待授权期间用户点了停止或页面退出。
       return;
     }
 
@@ -175,13 +162,12 @@ struct Index {
     });
     if (!started) {
       this.phase = RecogPhase.IDLE;
-      this.statusText = '麦克风启动失败';
+      this.verdict = '麦克风启动失败';
       return;
     }
     this.phase = RecogPhase.RECORDING;
     this.isRecording = true;
-    this.statusText = '正在识别';
-    this.frozenTime = Date.now();
+    this.verdict = '正在听…';
     this.needsRedraw = true;
   }
 
@@ -189,10 +175,10 @@ struct Index {
     if (this.phase !== RecogPhase.RECORDING) {
       return;
     }
-    await this.stopSession(true);
+    await this.stopSession();
   }
 
-  private async stopSession(updateStatus: boolean): Promise<void> {
+  private async stopSession(): Promise<void> {
     if (this.phase === RecogPhase.STOPPING) {
       return;
     }
@@ -201,31 +187,28 @@ struct Index {
     await this.mic.stop();
     this.pcmQueue = [];
     this.phase = RecogPhase.IDLE;
-    this.frozenTime = this.lastActiveMs > 0 ? this.lastActiveMs : Date.now();
-    this.clearReading();
-    if (updateStatus) {
-      this.statusText = '已停止';
-    }
+    this.clearReading('已停止');
     this.needsRedraw = true;
   }
 
   handleForegroundChange(): void {
     if (!this.appForeground && this.phase === RecogPhase.RECORDING) {
-      this.stopSession(true);
+      this.stopSession();
     }
   }
 
   private resetSession(): void {
-    this.points = [];
     this.pcmQueue = [];
     this.recentMidi = [];
-    this.targetMidi = 69;
-    this.lastActiveMs = 0;
     this.smoothed = 0;
     this.hasSmoothed = false;
-    // 保留用户手动调好的视口位置，不要让「开始识别」把画面弹回顶部。
-    this.viewTarget = this.viewTop;
-    this.clearReading();
+    this.hasPitch = false;
+    this.level = 0;
+    this.levelStep = 0;
+    this.letter = '';
+    this.accidental = '';
+    this.octaveText = '';
+    this.accent = Accent.NONE;
     this.needsRedraw = true;
   }
 
@@ -246,20 +229,14 @@ struct Index {
       this.consumeFrames();
       this.needsRedraw = true;
     }
-    // 视口平滑跟随：只在需要时改变，避免每帧微抖。
-    if (Math.abs(this.viewTop - this.viewTarget) > 0.005) {
-      this.viewTop += (this.viewTarget - this.viewTop) * 0.18;
-      this.needsRedraw = true;
-    }
     if (this.canvasReady && this.needsRedraw) {
-      this.drawChart();
+      this.drawDial();
       this.needsRedraw = false;
     }
   }
 
   private consumeFrames(): void {
     let processed: number = 0;
-    // 从队列头部取连续帧，避免「取尾部丢弃头部」造成的分析窗口跳变。
     while (this.pcmQueue.length >= FRAME_SIZE && processed < 4) {
       const frame = new Int16Array(FRAME_SIZE);
       for (let i = 0; i < FRAME_SIZE; i++) {
@@ -272,74 +249,34 @@ struct Index {
   }
 
   private analyzeFrame(frame: Int16Array): void {
+    this.updateLevel(frame);
+
     const freq: number = this.analyzer.detect(frame);
     if (freq <= 0) {
-      this.markSilent();
+      this.clearReading('');
       return;
     }
     const rawMidi: number = frequencyToMidi(freq);
     if (rawMidi < BOTTOM_MIDI - 1 || rawMidi > TOP_MIDI + 1) {
-      this.markSilent();
+      this.clearReading('');
       return;
     }
 
-    // 中值滤波稳定音名判定，指数平滑稳定曲线走向，避免逐帧抖动。
+    // 中值滤波稳定音名判定，指数平滑稳定指针走向。
     this.recentMidi.push(rawMidi);
     if (this.recentMidi.length > 5) {
       this.recentMidi.shift();
     }
     const stableMidi: number = this.medianOf(this.recentMidi);
-    this.smoothed = this.hasSmoothed ? this.smoothed * (1 - SMOOTH_ALPHA) + rawMidi * SMOOTH_ALPHA : rawMidi;
+    this.smoothed = this.hasSmoothed ? this.smoothed * 0.58 + rawMidi * 0.42 : rawMidi;
     this.hasSmoothed = true;
 
-    const clamped: number = Math.max(BOTTOM_MIDI, Math.min(TOP_MIDI, this.smoothed));
-    const reading: PitchReading = readingFromMidi(clamped);
+    const reading: PitchReading = readingFromMidi(this.smoothed);
     if (!reading.valid) {
-      this.markSilent();
+      this.clearReading('');
       return;
     }
-    const noteMidi: number = Math.max(BOTTOM_MIDI, Math.min(TOP_MIDI, Math.round(stableMidi)));
-    this.applyReading(reading);
-    this.targetMidi = noteMidi;
-    this.updateViewport(clamped);
-    this.pushPoint(clamped, noteMidi, true);
-  }
-
-  /**
-   * 视口跟随：默认停在 E5 起算的 22 行内；唱到视口下方时整体平滑下移，
-   * 让当前音至少位于底部往上 3 行处。只平移不缩放，行高与音名字号恒定。
-   */
-  /**
-   * 视口跟随：带死区，音高停留在视口中段时视口完全不动；
-   * 只有当音高逼近上下边缘时才平移一次，把它放回距边缘 FOLLOW_ROWS 行的位置。
-   * 只平移不缩放，行高与音名字号恒定。
-   */
-  private updateViewport(pitch: number): void {
-    // 用户手动定位过视口时先不抢，除非唱出了画面。
-    const inView: boolean = pitch <= this.viewTop - 1 && pitch >= this.viewTop - VIEW_ROWS + 1;
-    if (this.manualHold && inView) {
-      return;
-    }
-    this.manualHold = false;
-
-    const base: number = this.viewTarget;
-    if (pitch > base - EDGE_ROWS) {
-      // 逼近上边缘：整体上移，让当前音落回距顶部 FOLLOW_ROWS 行处。
-      this.viewTarget = this.clampViewTop(pitch + FOLLOW_ROWS);
-    } else if (pitch < base - VIEW_ROWS + EDGE_ROWS) {
-      // 逼近下边缘：整体下移，让当前音落回距底部 FOLLOW_ROWS 行处。
-      this.viewTarget = this.clampViewTop(pitch + VIEW_ROWS - FOLLOW_ROWS);
-    }
-  }
-
-  /** 视口顶部的允许范围：上方不超过 E5，下方最多把 E2 露在最底。 */
-  private clampViewTop(top: number): number {
-    const minTop: number = BOTTOM_MIDI + VIEW_ROWS - 0.5;
-    const maxTop: number = DEFAULT_VIEW_TOP;
-    if (top < minTop) {
-      return minTop;
-    }
-    return top > maxTop ? maxTop : top;
+    this.applyReading(reading, stableMidi);
   }
 
   private medianOf(values: number[]): number {
@@ -348,385 +285,388 @@ struct Index {
     return sorted[Math.floor(sorted.length / 2)];
   }
 
-  private applyReading(reading: PitchReading): void {
-    this.noteLabel = reading.noteName;
-    this.centsLabel = formatCents(reading);
-    this.accuracyText = accuracyLabel(reading.accuracy);
-    const clamped: number = Math.max(-50, Math.min(50, reading.cents));
-    this.pointerRatio = (clamped + 50) / 100;
-  }
-
-  private markSilent(): void {
-    this.clearReading();
-    this.pushPoint(0, 0, false);
-  }
-
-  /** 无有效音高：音名、音分、音准显示「--」，指针回到正中。 */
-  private clearReading(): void {
-    this.noteLabel = '--';
-    this.centsLabel = '--';
-    this.accuracyText = '--';
-    this.pointerRatio = 0.5;
-  }
-
-  private pushPoint(midi: number, noteMidi: number, valid: boolean): void {
-    const now: number = Date.now();
-    const last: CurvePoint | undefined = this.points.length > 0 ? this.points[this.points.length - 1] : undefined;
-    if (!valid && (last === undefined || !last.valid)) {
-      // 静音只打一个断点即可，避免用无效点淹没时间轴。
-      return;
+  /** 由平滑后的音高刷新顶部音名、评语与指针角度。 */
+  private applyReading(reading: PitchReading, stableMidi: number): void {
+    const displayMidi: number = Math.round(stableMidi);
+    const nextLetter: string = noteLetter(displayMidi);
+    const nextAcc: string = noteAccidental(displayMidi);
+    const nextOctave: string = noteOctave(displayMidi).toString();
+    if (nextLetter !== this.letter) {
+      this.letter = nextLetter;
     }
-    const point = new CurvePoint();
-    point.time = now;
-    point.midi = midi;
-    point.noteMidi = noteMidi;
-    point.valid = valid;
-    this.points.push(point);
-    if (valid) {
-      this.lastActiveMs = now;
+    if (nextAcc !== this.accidental) {
+      this.accidental = nextAcc;
+    }
+    if (nextOctave !== this.octaveText) {
+      this.octaveText = nextOctave;
     }
 
-    const cutoff: number = now - WINDOW_MS - 2000;
-    while (this.points.length > 0 && this.points[0].time < cutoff) {
-      this.points.shift();
+    const nextVerdict: string = verdictLabel(reading.cents, true);
+    if (nextVerdict !== this.verdict) {
+      this.verdict = nextVerdict;
+    }
+    const nextAccent: Accent = reading.accuracy === 1 ? Accent.IN_TUNE
+      : (reading.accuracy === 2 ? Accent.SHARP : Accent.FLAT);
+    if (nextAccent !== this.accent) {
+      this.accent = nextAccent;
+    }
+
+    this.hasPitch = true;
+    // 指针角 = 音级 * 30° + 音分偏移，C 在正上方。
+    this.needleDeg = (((this.smoothed % 12) + 12) % 12) * STEP_DEG;
+  }
+
+  /** 无有效音高：清空音名，评语回到等待态，指针淡出。 */
+  private clearReading(whenIdle: string): void {
+    this.hasPitch = false;
+    if (this.letter.length > 0) {
+      this.letter = '';
+      this.accidental = '';
+      this.octaveText = '';
+    }
+    if (this.accent !== Accent.NONE) {
+      this.accent = Accent.NONE;
+    }
+    const next: string = whenIdle.length > 0 ? whenIdle
+      : (this.isRecording ? '正在听…' : '点开始，随后唱一个音');
+    if (next !== this.verdict) {
+      this.verdict = next;
+    }
+  }
+
+  /** 输入电平：把帧 RMS 折算到 -60~0dB 的 0~1 区间，驱动底部电平条。 */
+  private updateLevel(frame: Int16Array): void {
+    let sum: number = 0;
+    for (let i = 0; i < frame.length; i++) {
+      const v: number = frame[i] / 32768;
+      sum += v * v;
+    }
+    const rms: number = Math.sqrt(sum / frame.length);
+    const db: number = 20 * Math.log10(rms + 1e-6);
+    let target: number = (db + 60) / 60;
+    if (target < 0) {
+      target = 0;
+    } else if (target > 1) {
+      target = 1;
+    }
+    this.level += (target - this.level) * 0.35;
+    const step: number = Math.round(this.level * METER_BARS);
+    if (step !== this.levelStep) {
+      this.levelStep = step;
     }
   }
 
   // ---------------------------------------------------------------- 绘制
 
-  private nowMs(): number {
-    return this.isRecording ? Date.now() : this.frozenTime;
+  private deg2rad(deg: number): number {
+    return deg * Math.PI / 180;
   }
 
-  /**
-   * 把时间换算成绘图区横坐标：最新时刻落在播放头，最早时刻落在音名标牌右侧，
-   * 保证曲线与参考块不会压到左侧音名列。
-   * 注意：ArkUI Canvas 的绘制单位是 vp，不可再乘设备密度。
-   */
-  private timeToX(time: number, plotLeft: number, width: number): number {
-    const playheadX: number = width * PLAYHEAD_RATIO;
-    const span: number = playheadX - plotLeft;
-    const age: number = this.nowMs() - time;
-    const x: number = playheadX - (age / WINDOW_MS) * span;
-    if (x < plotLeft) {
-      return plotLeft;
+  /** 当前八度在弧带中的格子序号；无音高或超出 0~6 时返回 -1。 */
+  private activeOctave(): number {
+    if (!this.hasPitch || this.octaveText.length === 0) {
+      return -1;
     }
-    return x > playheadX ? playheadX : x;
+    const value: number = Number.parseInt(this.octaveText);
+    if (Number.isNaN(value)) {
+      return -1;
+    }
+    if (value < 0) {
+      return 0;
+    }
+    return value > BAND_CELLS - 1 ? BAND_CELLS - 1 : value;
   }
 
-  /** 将连续相同目标音的采样点合并为一段参考块。 */
-  private buildBands(): Band[] {
-    const bands: Band[] = [];
-    let current: Band | undefined = undefined;
-    for (let i = 0; i < this.points.length; i++) {
-      const point: CurvePoint = this.points[i];
-      if (!point.valid) {
-        if (current !== undefined) {
-          bands.push(current);
-          current = undefined;
-        }
-        continue;
-      }
-      if (current === undefined || current.noteMidi !== point.noteMidi) {
-        if (current !== undefined) {
-          bands.push(current);
-        }
-        const band = new Band();
-        band.noteMidi = point.noteMidi;
-        band.startTime = point.time;
-        band.endTime = point.time;
-        current = band;
-      } else {
-        current.endTime = point.time;
-      }
-    }
-    if (current !== undefined) {
-      bands.push(current);
-    }
-    return bands;
-  }
-
-  private drawChart(): void {
+  private drawDial(): void {
     if (!this.canvasReady) {
       return;
     }
-    const width: number = this.chartWidth;
-    const height: number = this.chartHeight;
+    const width: number = this.dialWidth;
+    const height: number = this.dialHeight;
     if (width <= 0 || height <= 0) {
       return;
     }
     const ctx = this.ctx;
-    const rowHeight: number = height / VIEW_ROWS;
-    const viewTop: number = this.viewTop;
-    // 标牌宽度随行高走（原型约为行高的 2.3 倍），保证放大字号后文字不贴边。
-    const chipWidth: number = Math.min(Math.max(rowHeight * 2.35, 42), 76);
-    const playheadX: number = width * PLAYHEAD_RATIO;
-    const nowMs: number = this.nowMs();
-    // 视口内可见的音（含被裁切的半行）。
-    const firstMidi: number = Math.min(TOP_MIDI, Math.ceil(viewTop - 0.5));
-    const lastMidi: number = Math.max(BOTTOM_MIDI, Math.floor(viewTop - VIEW_ROWS + 0.5));
-
     ctx.clearRect(0, 0, width, height);
 
-    // 1. 卷帘底色：白键行浅、黑键行深，逐行交替。
-    for (let midi = firstMidi; midi >= lastMidi; midi--) {
-      const y: number = (viewTop - midi - 0.5) * rowHeight;
-      ctx.fillStyle = isNaturalNote(midi) ? COLOR_ROW_NATURAL : COLOR_ROW_SHARP;
-      ctx.fillRect(0, y, width, rowHeight + 0.4);
-    }
+    // 八度弧外径是 1.155R，必须给左右留出余量，否则窄屏上弧带会被裁掉。
+    const radius: number = Math.min(width * 0.425, height * 0.44);
+    const cx: number = width / 2;
+    // 圆盘 + 弧带整体（高度 2.155R）略偏上放置，避免表盘在竖向显得漂浮。
+    const cy: number = (height - radius * 2.155) * 0.40 + radius;
 
-    // 2. 左侧音名标牌：浅色底 + 深色字，只标注白键音（与原型一致）。
-    // 注意：Canvas 的 ctx.font 字号单位是 px（物理像素），而坐标与线宽是 vp，
-    // 因此字号必须显式乘一次设备密度，否则字会小到看不清（实测差距正好是 density 倍）。
-    const chipGap: number = Math.max(1, rowHeight * 0.05);
-    const noteFontVp: number = Math.max(11, Math.min(rowHeight * 0.84, 26));
-    const noteFontPx: number = this.getUIContext().vp2px(noteFontVp);
-    ctx.font = `${noteFontPx}px sans-serif`;
+    this.drawFace(ctx, cx, cy, radius);
+    this.drawTicks(ctx, cx, cy, radius);
+    this.drawNoteLabels(ctx, cx, cy, radius);
+    this.drawNeedle(ctx, cx, cy, radius);
+    this.drawOctaveBand(ctx, cx, cy, radius);
+  }
+
+  private drawFace(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
+    const gradient = ctx.createRadialGradient(cx, cy, radius * 0.05, cx, cy, radius);
+    gradient.addColorStop(0, C_DIAL_CENTER);
+    gradient.addColorStop(1, C_DIAL_EDGE);
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = C_DIAL_LINE;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  /** 刻度：每 6° 一根短刻度，每 30°（正好一个音）一根长刻度。 */
+  private drawTicks(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
+    ctx.strokeStyle = C_TICK;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 60; i++) {
+      const major: boolean = i % 5 === 0;
+      const rIn: number = radius * (major ? 0.828 : 0.868);
+      const rOut: number = radius * 0.922;
+      const rad: number = this.deg2rad(i * 6 - 90);
+      ctx.beginPath();
+      ctx.moveTo(cx + rIn * Math.cos(rad), cy + rIn * Math.sin(rad));
+      ctx.lineTo(cx + rOut * Math.cos(rad), cy + rOut * Math.sin(rad));
+      ctx.lineWidth = major ? 2.2 : 1;
+      ctx.stroke();
+    }
+  }
+
+  private drawNoteLabels(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
+    const labelRadius: number = radius * 0.705;
+    const fontVp: number = Math.max(11, radius * 0.125);
+    // Canvas 的 ctx.font 字号单位是 px（物理像素），坐标单位是 vp，这里必须换算。
+    ctx.font = `${this.getUIContext().vp2px(fontVp)}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    for (let midi = firstMidi; midi >= lastMidi; midi--) {
-      if (!isNaturalNote(midi)) {
-        continue;
-      }
-      const y: number = (viewTop - midi - 0.5) * rowHeight;
-      ctx.fillStyle = COLOR_CHIP_BG;
-      ctx.fillRect(0, y + chipGap, chipWidth, rowHeight - chipGap * 2);
-      ctx.fillStyle = COLOR_CHIP_TEXT;
-      ctx.fillText(midiToNoteName(midi), chipWidth / 2, y + rowHeight / 2 + 0.4);
+    ctx.fillStyle = C_INK;
+    for (let pc = 0; pc < 12; pc++) {
+      const rad: number = this.deg2rad(pc * STEP_DEG - 90);
+      ctx.fillText(DIAL_NAMES[pc], cx + labelRadius * Math.cos(rad), cy + labelRadius * Math.sin(rad));
     }
+  }
 
-    // 3. 橘色参考块：目标标准音所在的整行，横向覆盖该音持续的时长。
-    const bands: Band[] = this.buildBands();
-    if (bands.length === 0) {
-      // 尚未采集到音高时，给出当前目标音的参考区间，便于对照。
-      ctx.globalAlpha = 0.45;
-      ctx.fillStyle = COLOR_BAND;
-      ctx.fillRect(chipWidth, (viewTop - this.targetMidi - 0.5) * rowHeight,
-        playheadX - chipWidth, rowHeight);
-      ctx.globalAlpha = 1;
-    } else {
-      for (let i = 0; i < bands.length; i++) {
-        const band: Band = bands[i];
-        const startX: number = this.timeToX(band.startTime, chipWidth, width);
-        const endX: number = this.timeToX(band.endTime, chipWidth, width);
-        if (endX <= chipWidth || startX >= playheadX) {
-          continue;
-        }
-        const left: number = Math.max(chipWidth, startX - 0.6);
-        ctx.fillStyle = COLOR_BAND;
-        ctx.fillRect(left, (viewTop - band.noteMidi - 0.5) * rowHeight,
-          Math.max(endX - left, 1.6), rowHeight);
-      }
-    }
-
-    // 4. 人声音高曲线：白色描边，逐点连成折线，静音处断开。
-    ctx.strokeStyle = COLOR_CURVE;
-    ctx.lineWidth = Math.max(1.6, rowHeight * 0.085);
+  private drawNeedle(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
+    const rad: number = this.deg2rad(this.needleDeg - 90);
+    const tip: number = radius * 0.805;
+    ctx.globalAlpha = this.hasPitch ? 1 : 0.22;
+    ctx.strokeStyle = C_GOLD;
+    ctx.lineWidth = Math.max(3, radius * 0.032);
     ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
     ctx.beginPath();
-    let drawing: boolean = false;
-    for (let i = 0; i < this.points.length; i++) {
-      const point: CurvePoint = this.points[i];
-      if (nowMs - point.time > WINDOW_MS) {
-        continue;
-      }
-      if (!point.valid) {
-        drawing = false;
-        continue;
-      }
-      const x: number = this.timeToX(point.time, chipWidth, width);
-      const y: number = (viewTop - point.midi) * rowHeight;
-      if (drawing) {
-        ctx.lineTo(x, y);
-      } else {
-        ctx.moveTo(x, y);
-        drawing = true;
-      }
-    }
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + tip * Math.cos(rad), cy + tip * Math.sin(rad));
     ctx.stroke();
 
-    // 5. 播放头竖线。
-    ctx.fillStyle = COLOR_PLAYHEAD;
-    ctx.fillRect(playheadX - 0.6, 0, 1.2, height);
+    // 轴心：单个圆。
+    ctx.fillStyle = C_GOLD;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * 0.072, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  /** 底部八度弧带：0~6 共 7 格，以正下方为中心对称，当前八度用金色高亮。 */
+  private drawOctaveBand(ctx: CanvasRenderingContext2D, cx: number, cy: number, radius: number): void {
+    const rIn: number = radius * 1.005;
+    const rOut: number = radius * 1.155;
+    const gap: number = 1.2;
+    // 弧带起点：中心角 + 总跨度的一半，保证左右对称。
+    const start: number = BAND_CENTER_DEG + (BAND_CELL_DEG * BAND_CELLS) / 2;
+    const active: number = this.activeOctave();
+    const fontVp: number = Math.max(10, radius * 0.105);
+    ctx.font = `${this.getUIContext().vp2px(fontVp)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let i = 0; i < BAND_CELLS; i++) {
+      const a0: number = start - i * BAND_CELL_DEG - gap / 2;
+      const a1: number = start - (i + 1) * BAND_CELL_DEG + gap / 2;
+      const isActive: boolean = i === active;
+      ctx.fillStyle = isActive ? C_GOLD : C_BAND;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rOut, this.deg2rad(a0), this.deg2rad(a1), true);
+      ctx.arc(cx, cy, rIn, this.deg2rad(a1), this.deg2rad(a0), false);
+      ctx.closePath();
+      ctx.fill();
+
+      const mid: number = this.deg2rad((a0 + a1) / 2);
+      const textR: number = (rIn + rOut) / 2;
+      ctx.fillStyle = isActive ? '#2B2410' : C_BAND_TEXT;
+      ctx.fillText(i.toString(), cx + textR * Math.cos(mid), cy + textR * Math.sin(mid));
+    }
   }
 
   // ---------------------------------------------------------------- 界面
 
+  private verdictColor(): string {
+    if (this.accent === Accent.SHARP) {
+      return C_RED;
+    }
+    if (this.accent === Accent.FLAT) {
+      return C_BLUE;
+    }
+    if (this.accent === Accent.IN_TUNE) {
+      return C_GREEN;
+    }
+    return C_INK;
+  }
+
+  private barColor(index: number): string {
+    if (index >= this.levelStep) {
+      return C_METER_IDLE;
+    }
+    if (index < 10) {
+      return C_GREEN;
+    }
+    if (index < 12) {
+      return C_GOLD_DEEP;
+    }
+    return C_RED;
+  }
+
   build() {
     Column() {
-      this.buildIndicator()
-      this.buildRoll()
-      this.buildFooter()
+      this.buildHeader()
+      this.buildDial()
+      this.buildMeter()
+      this.buildButtons()
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(COLOR_PAGE)
-    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .linearGradient({
+      direction: GradientDirection.Bottom,
+      colors: [['#F8F4EE', 0.0], ['#E8E2D9', 1.0]]
+    })
   }
 
   @Builder
-  buildIndicator() {
+  buildHeader() {
     Column() {
-      // 音名居中大字，两侧标出 ±50 音分端点（与原型同一行）。
-      Stack({ alignContent: Alignment.Center }) {
-        Row() {
-          Text('-50c')
-            .fontSize(11)
-            .fontColor(COLOR_TEXT_DIM)
-            .id('cents_minus_label')
-          Blank()
-          Text('+50c')
-            .fontSize(11)
-            .fontColor(COLOR_TEXT_DIM)
-            .id('cents_plus_label')
-        }
-        .width('100%')
-
-        Text(this.noteLabel)
-          .id('note_label')
-          .fontSize(24)
-          .fontWeight(FontWeight.Bold)
-          .fontColor('#FFFFFF')
-          .letterSpacing(0.5)
-      }
-      .width('100%')
-      .height(30)
-
-      // 音分指针：白色滑条在 ±50 音分之间移动。
-      Stack({ alignContent: Alignment.Center }) {
-        Row()
-          .width('100%')
-          .height(1)
-          .backgroundColor(COLOR_TRACK)
-        Row() {
-          Column()
-            .width(9)
-            .height(16)
-            .backgroundColor('#FFFFFF')
-            .borderRadius(3)
-            .id('cents_pointer')
-        }
-        .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .translate({ x: (this.pointerRatio - 0.5) * Math.max(this.trackWidth - 9, 0), y: 0 })
-      }
-      .width('100%')
-      .height(20)
-      .margin({ top: 2 })
-      .onAreaChange((oldArea: Area, newArea: Area) => {
-        const width: number = newArea.width as number;
-        if (width > 0 && Math.abs(width - this.trackWidth) > 0.5) {
-          this.trackWidth = width;
-        }
-      })
-
       Row() {
-        Text(this.centsLabel)
-          .id('cents_label')
-          .fontSize(12)
-          .fontColor(COLOR_ACCENT)
-        Text(this.accuracyText)
-          .id('accuracy_label')
-          .fontSize(12)
-          .fontColor(COLOR_TEXT_DIM)
-          .margin({ left: 8 })
+        Text(this.letter)
+          .id('note_letter')
+          .fontSize(84)
+          .fontColor(C_COPPER)
+          .fontWeight(FontWeight.Regular)
+        Column() {
+          Text(this.accidental)
+            .id('note_accidental')
+            .fontSize(26)
+            .fontColor(C_COPPER)
+          Text(this.octaveText)
+            .id('octave_label')
+            .fontSize(32)
+            .fontColor(C_COPPER)
+        }
+        .height(92)
+        .alignItems(HorizontalAlign.Start)
+        .justifyContent(FlexAlign.SpaceBetween)
+        .margin({ left: 2, top: 4, bottom: 4 })
       }
+      .layoutWeight(1)
       .width('100%')
       .justifyContent(FlexAlign.Center)
-      .margin({ top: 2 })
-      .height(16)
-    }
-    .width('100%')
-    .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-    .backgroundColor(COLOR_PANEL)
-    .borderRadius(14)
-  }
+      .alignItems(VerticalAlign.Center)
 
-  @Builder
-  buildRoll() {
-    Column() {
-      Canvas(this.ctx)
-        .width('100%')
-        .height('100%')
-        .onReady(() => {
-          this.canvasReady = true;
-          this.needsRedraw = true;
-          this.drawChart();
-        })
-        .onAreaChange((oldArea: Area, newArea: Area) => {
-          const width: number = newArea.width as number;
-          const height: number = newArea.height as number;
-          if (width > 0) {
-            this.chartWidth = width;
-          }
-          if (height > 0) {
-            this.chartHeight = height;
-          }
-          this.needsRedraw = true;
-        })
-        // 手指上下拖动卷帘：向下拖看高音、向上拖看低音。
-        .gesture(
-          PanGesture({ fingers: 1, direction: PanDirection.Vertical, distance: 1 })
-            .onActionStart(() => {
-              this.dragBaseTop = this.viewTop;
-              this.manualHold = true;
-            })
-            .onActionUpdate((event: GestureEvent) => {
-              const rowHeight: number = this.chartHeight > 0 ? this.chartHeight / VIEW_ROWS : 1;
-              this.viewTop = this.clampViewTop(this.dragBaseTop + event.offsetY / rowHeight);
-              this.viewTarget = this.viewTop;
-              this.manualHold = true;
-              this.needsRedraw = true;
-            })
-        )
-    }
-    .width('100%')
-    .layoutWeight(1)
-    .margin({ top: 10 })
-    .clip(true)
-  }
-
-  @Builder
-  buildFooter() {
-    Column() {
-      Text(this.statusText)
-        .id('status_label')
-        .fontSize(12)
-        .fontColor(COLOR_TEXT_DIM)
-        .height(18)
-        .textAlign(TextAlign.Center)
       Row() {
-        Button('开始识别')
-          .id('start_btn')
-          .fontSize(15)
-          .fontWeight(FontWeight.Medium)
-          .height(44)
+        Text('♭')
+          .fontSize(22)
+          .fontColor(C_INK)
+        Text(this.verdict)
+          .id('verdict_label')
+          .fontSize(17)
+          .fontColor(this.verdictColor())
           .layoutWeight(1)
-          .enabled(!this.isRecording)
-          .backgroundColor(this.isRecording ? '#26292E' : COLOR_ACCENT)
-          .fontColor(this.isRecording ? '#6B7076' : '#FFFFFF')
-          .onClick(() => {
-            this.onStartClick();
-          })
-        Button('停止识别')
-          .id('stop_btn')
-          .fontSize(15)
-          .height(44)
-          .layoutWeight(1)
-          .margin({ left: 12 })
-          .enabled(this.isRecording)
-          .backgroundColor(this.isRecording ? '#2E3339' : '#1A1D21')
-          .fontColor(this.isRecording ? '#FFFFFF' : '#5C6167')
-          .onClick(() => {
-            this.onStopClick();
-          })
+          .textAlign(TextAlign.Center)
+          .maxLines(1)
+        Text('♯')
+          .fontSize(22)
+          .fontColor(C_INK)
       }
       .width('100%')
-      .margin({ top: 4 })
+      .height(42)
+      .padding({ left: 18, right: 18 })
+
+      Row()
+        .width('100%')
+        .height(2.5)
+        .backgroundColor(C_BLUE)
     }
     .width('100%')
-    .margin({ top: 8 })
+    .height(HEADER_H)
+  }
+
+  @Builder
+  buildDial() {
+    Canvas(this.ctx)
+      .width('100%')
+      .layoutWeight(1)
+      .onReady(() => {
+        this.canvasReady = true;
+        this.needsRedraw = true;
+        this.drawDial();
+      })
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        const width: number = newArea.width as number;
+        const height: number = newArea.height as number;
+        if (width > 0) {
+          this.dialWidth = width;
+        }
+        if (height > 0) {
+          this.dialHeight = height;
+        }
+        this.needsRedraw = true;
+      })
+  }
+
+  @Builder
+  buildMeter() {
+    Row({ space: 3 }) {
+      ForEach(this.meterIndexes, (index: number) => {
+        Column()
+          .width(3.5)
+          .height(11)
+          .borderRadius(1.5)
+          .backgroundColor(this.barColor(index))
+      }, (index: number) => index.toString())
+    }
+    .id('level_meter')
+    .width('100%')
+    .height(26)
+    .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  buildButtons() {
+    Row() {
+      Button('开始识别')
+        .id('start_btn')
+        .fontSize(15)
+        .fontWeight(FontWeight.Medium)
+        .height(44)
+        .layoutWeight(1)
+        .enabled(!this.isRecording)
+        .backgroundColor(this.isRecording ? '#E6DFD3' : C_GOLD)
+        .fontColor(this.isRecording ? '#A9A196' : '#3B2E0E')
+        .onClick(() => {
+          this.onStartClick();
+        })
+      Button('停止识别')
+        .id('stop_btn')
+        .fontSize(15)
+        .height(44)
+        .layoutWeight(1)
+        .margin({ left: 12 })
+        .enabled(this.isRecording)
+        .backgroundColor(this.isRecording ? '#4A4640' : '#E3DCD0')
+        .fontColor(this.isRecording ? '#F5F1EA' : '#B3ABA0')
+        .onClick(() => {
+          this.onStopClick();
+        })
+    }
+    .width('100%')
+    .padding({ left: 18, right: 18 })
+    .margin({ top: 4, bottom: 10 })
   }
 }

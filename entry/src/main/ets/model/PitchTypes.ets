@@ -26,27 +26,57 @@ export const MAX_QUEUE: number = 32000;
 /** 可识别音域：上限 E5（76），下限 E2（40，约 82Hz，与自相关 lag 上限一致）。 */
 export const TOP_MIDI: number = 76;
 export const BOTTOM_MIDI: number = 40;
-/** 默认视口顶部的 MIDI 边界（E5 行上沿），初始不显示黑键下方以外的行。 */
-export const DEFAULT_VIEW_TOP: number = TOP_MIDI + 0.5;
 
 /** 准音容差（音分）。 */
 export const CENTS_TOLERANCE: number = 25;
-/** 曲线时间窗口（毫秒）：窗口越短曲线左移越快。 */
-export const WINDOW_MS: number = 6000;
-/**
- * 视口可见的半音行数。人声音域有限，视口只保留 22 行（约 1.8 个八度），
- * 单行更高、音名更大；唱到视口外的低音时由视口平移跟随，而不是压缩行高。
- */
-export const VIEW_ROWS: number = 22;
+
+/** 调音盘上的十二音名（按 C 起、顺时针排列，与参考界面一致）。 */
+export const DIAL_NAMES: string[] = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 
 const PITCH_CLASS_LABELS: string[] = ['C', 'C#/Db', 'D', 'D#/Eb', 'E', 'F', 'F#/Gb', 'G', 'G#/Ab', 'A', 'A#/Bb', 'B'];
 const NATURAL_PITCH_CLASSES: number[] = [0, 2, 4, 5, 7, 9, 11];
 
-/** 是否白键音（C D E F G A B），用于行底色交替与音名标牌。 */
+/** 是否白键音（C D E F G A B）。 */
 export function isNaturalNote(midi: number): boolean {
   const rounded: number = Math.round(midi);
   const pc: number = ((rounded % 12) + 12) % 12;
   return NATURAL_PITCH_CLASSES.indexOf(pc) >= 0;
+}
+
+function pitchClassOf(midi: number): number {
+  return ((Math.round(midi) % 12) + 12) % 12;
+}
+
+/** 音名字母，例如 51 -> 'E'。 */
+export function noteLetter(midi: number): string {
+  const name: string = DIAL_NAMES[pitchClassOf(midi)];
+  return name.charAt(0);
+}
+
+/** 变化音记号，升号为 ♯、降号为 ♭，自然音为空串。 */
+export function noteAccidental(midi: number): string {
+  const name: string = DIAL_NAMES[pitchClassOf(midi)];
+  return name.length > 1 ? name.substring(1) : '';
+}
+
+/** 八度数字（科学音高记法），例如 51 -> 2。 */
+export function noteOctave(midi: number): number {
+  return Math.floor(Math.round(midi) / 12) - 1;
+}
+
+/** 音准评语：5 音分内算准，25 音分内算稍高/稍低，超出则为高/低了一点。 */
+export function verdictLabel(cents: number, valid: boolean): string {
+  if (!valid) {
+    return '';
+  }
+  const offset: number = Math.abs(cents);
+  if (offset <= 5) {
+    return '准';
+  }
+  if (offset <= CENTS_TOLERANCE) {
+    return cents > 0 ? '稍高' : '稍低';
+  }
+  return cents > 0 ? '高了一点' : '低了一点';
 }
 
 export enum AccuracyState {

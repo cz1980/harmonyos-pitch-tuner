@@ -10,3 +10,13 @@
 /.clang-tidy
 **/.test
 /.appanalyzer
+
+# 本地工具与笔记
+.codeartsdoer/
+.workbuddy/
+.build-profile.local.bak
+
+# 系统与日志
+.DS_Store
+Thumbs.db
+*.log

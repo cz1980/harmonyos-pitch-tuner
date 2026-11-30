@@ -47,7 +47,24 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       hilog.info(DOMAIN, 'testTag', 'Succeeded in loading the content.');
+      this.applySystemBarTheme(windowStage);
     });
+  }
+
+  /** 页面是浅色米色底，系统状态栏/导航栏跟随，避免顶部出现黑色条带。 */
+  private applySystemBarTheme(windowStage: window.WindowStage): void {
+    try {
+      const mainWindow: window.Window = windowStage.getMainWindowSync();
+      mainWindow.setWindowBackgroundColor('#F8F4EE');
+      mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#F8F4EE',
+        statusBarContentColor: '#2B2A28',
+        navigationBarColor: '#E8E2D9',
+        navigationBarContentColor: '#2B2A28'
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, 'testTag', 'set system bar failed: %{public}s', JSON.stringify(e));
+    }
   }
 
   onWindowStageDestroy(): void {

@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "module description"
+      "value": "人声音高与音准实时检测"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "description"
+      "value": "人声音准检测"
     },
     {
       "name": "EntryAbility_label",
-      "value": "label"
+      "value": "音准仪"
     },
     {
       "name": "mic_permission_reason",
