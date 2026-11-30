@@ -19,30 +19,63 @@ import { MicCapturer } from '../service/MicCapturer';
 import { ensureMicPermission } from '../service/PermissionHelper';
 import { PitchAnalyzer } from '../service/PitchAnalyzer';
 import {
-  AccuracyState,
   PitchReading,
   accuracyLabel,
   formatCents,
   frequencyToMidi,
+  isNaturalNote,
   midiToNoteName,
   readingFromMidi,
   BOTTOM_MIDI,
+  DEFAULT_VIEW_TOP,
   FRAME_SIZE,
   HOP_SIZE,
   MAX_QUEUE,
-  SCALE_MIDIS,
   TOP_MIDI,
+  VIEW_ROWS,
   WINDOW_MS
 } from '../model/PitchTypes';
 
 const DOMAIN: number = 0x0100;
 const TAG: string = 'PitchPage';
 
+// ------------------------------------------------------------------ 配色
+// 取自参考原型实测像素值，保证与原型一致的深色卷帘观感。
+const COLOR_PAGE: string = '#000000';
+const COLOR_PANEL: string = '#1D2025';
+const COLOR_ROW_NATURAL: string = '#2E3339';
+const COLOR_ROW_SHARP: string = '#222A2C';
+const COLOR_CHIP_BG: string = '#BFC8D1';
+const COLOR_CHIP_TEXT: string = '#0F1216';
+const COLOR_BAND: string = '#D57D01';
+const COLOR_CURVE: string = '#FFF6E3';
+const COLOR_PLAYHEAD: string = '#C7CFD7';
+const COLOR_TRACK: string = '#3B4149';
+const COLOR_TEXT_DIM: string = '#8A939C';
+const COLOR_ACCENT: string = '#D57D01';
+
+/** 播放头位置占绘图区宽度比例，右侧留出少量「未来」区域，与原型一致。 */
+const PLAYHEAD_RATIO: number = 0.865;
+/** 音高进入距上下边缘 EDGE_ROWS 行内才触发视口平移。 */
+const EDGE_ROWS: number = 2;
+/** 触发后把当前音放到距该边缘 FOLLOW_ROWS 行处，差值即回滞，避免来回抖动。 */
+const FOLLOW_ROWS: number = 4;
+/** 平滑系数：曲线跟随原始音高的比例。 */
+const SMOOTH_ALPHA: number = 0.42;
+
 /** 曲线上的一个采样点；valid=false 表示该时刻无有效音高，曲线在此断开。 */
 class CurvePoint {
   public time: number = 0;
   public midi: number = 0;
+  public noteMidi: number = 0;
   public valid: boolean = false;
+}
+
+/** 橘色参考块：某个目标标准音持续的一段时间。 */
+class Band {
+  public noteMidi: number = 0;
+  public startTime: number = 0;
+  public endTime: number = 0;
 }
 
 /** 识别状态机：空闲 / 申请授权中 / 识别中 / 停止中。 */
@@ -62,12 +95,11 @@ struct Index {
   @State statusText: string = '未开始';
   @State isRecording: boolean = false;
   @State pointerRatio: number = 0.5;
+  /** 视口顶部对应的 MIDI 值（y=0 处的音高），随演唱音高平滑下移。 */
+  @State viewTop: number = DEFAULT_VIEW_TOP;
   @State chartWidth: number = 0;
   @State chartHeight: number = 0;
   @State trackWidth: number = 0;
-  @State curveMeterWidth: number = 0;
-  @State pointerRightWidth: number = 0;
-  @State pointerLeftWidth: number = 0;
   @StorageProp('appForeground') @Watch('handleForegroundChange') appForeground: boolean = true;
 
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -76,12 +108,20 @@ struct Index {
   private mic: MicCapturer = new MicCapturer();
   private points: CurvePoint[] = [];
   private pcmQueue: number[] = [];
+  private recentMidi: number[] = [];
   private phase: RecogPhase = RecogPhase.IDLE;
   private targetMidi: number = 69;
+  private viewTarget: number = DEFAULT_VIEW_TOP;
+  /** 手势拖动开始时的视口顶部，避免累计位移换算漂移。 */
+  private dragBaseTop: number = DEFAULT_VIEW_TOP;
+  /** 用户手动定位视口后，暂停自动跟随，直到音高跑出画面或重新开始识别。 */
+  private manualHold: boolean = false;
   private frozenTime: number = 0;
   private lastActiveMs: number = 0;
   private timerId: number = -1;
   private needsRedraw: boolean = true;
+  private smoothed: number = 0;
+  private hasSmoothed: boolean = false;
 
   aboutToAppear(): void {
     this.frozenTime = Date.now();
@@ -178,10 +218,14 @@ struct Index {
   private resetSession(): void {
     this.points = [];
     this.pcmQueue = [];
+    this.recentMidi = [];
     this.targetMidi = 69;
     this.lastActiveMs = 0;
+    this.smoothed = 0;
+    this.hasSmoothed = false;
+    // 保留用户手动调好的视口位置，不要让「开始识别」把画面弹回顶部。
+    this.viewTarget = this.viewTop;
     this.clearReading();
-    this.updateMeters();
     this.needsRedraw = true;
   }
 
@@ -202,6 +246,11 @@ struct Index {
       this.consumeFrames();
       this.needsRedraw = true;
     }
+    // 视口平滑跟随：只在需要时改变，避免每帧微抖。
+    if (Math.abs(this.viewTop - this.viewTarget) > 0.005) {
+      this.viewTop += (this.viewTarget - this.viewTop) * 0.18;
+      this.needsRedraw = true;
+    }
     if (this.canvasReady && this.needsRedraw) {
       this.drawChart();
       this.needsRedraw = false;
@@ -210,33 +259,93 @@ struct Index {
 
   private consumeFrames(): void {
     let processed: number = 0;
+    // 从队列头部取连续帧，避免「取尾部丢弃头部」造成的分析窗口跳变。
     while (this.pcmQueue.length >= FRAME_SIZE && processed < 4) {
       const frame = new Int16Array(FRAME_SIZE);
-      const offset: number = this.pcmQueue.length - FRAME_SIZE;
       for (let i = 0; i < FRAME_SIZE; i++) {
-        frame[i] = this.pcmQueue[offset + i];
+        frame[i] = this.pcmQueue[i];
       }
       this.pcmQueue.splice(0, HOP_SIZE);
       this.analyzeFrame(frame);
       processed++;
     }
-    if (processed === 0) {
-      this.markSilent();
-    }
   }
 
   private analyzeFrame(frame: Int16Array): void {
     const freq: number = this.analyzer.detect(frame);
-    if (freq > 0) {
-      const reading: PitchReading = readingFromMidi(frequencyToMidi(freq));
-      if (reading.valid) {
-        this.applyReading(reading);
-        this.targetMidi = reading.nearestMidi;
-        this.pushPoint(reading.midiFloat, true);
-        return;
-      }
+    if (freq <= 0) {
+      this.markSilent();
+      return;
     }
-    this.markSilent();
+    const rawMidi: number = frequencyToMidi(freq);
+    if (rawMidi < BOTTOM_MIDI - 1 || rawMidi > TOP_MIDI + 1) {
+      this.markSilent();
+      return;
+    }
+
+    // 中值滤波稳定音名判定，指数平滑稳定曲线走向，避免逐帧抖动。
+    this.recentMidi.push(rawMidi);
+    if (this.recentMidi.length > 5) {
+      this.recentMidi.shift();
+    }
+    const stableMidi: number = this.medianOf(this.recentMidi);
+    this.smoothed = this.hasSmoothed ? this.smoothed * (1 - SMOOTH_ALPHA) + rawMidi * SMOOTH_ALPHA : rawMidi;
+    this.hasSmoothed = true;
+
+    const clamped: number = Math.max(BOTTOM_MIDI, Math.min(TOP_MIDI, this.smoothed));
+    const reading: PitchReading = readingFromMidi(clamped);
+    if (!reading.valid) {
+      this.markSilent();
+      return;
+    }
+    const noteMidi: number = Math.max(BOTTOM_MIDI, Math.min(TOP_MIDI, Math.round(stableMidi)));
+    this.applyReading(reading);
+    this.targetMidi = noteMidi;
+    this.updateViewport(clamped);
+    this.pushPoint(clamped, noteMidi, true);
+  }
+
+  /**
+   * 视口跟随：默认停在 E5 起算的 22 行内；唱到视口下方时整体平滑下移，
+   * 让当前音至少位于底部往上 3 行处。只平移不缩放，行高与音名字号恒定。
+   */
+  /**
+   * 视口跟随：带死区，音高停留在视口中段时视口完全不动；
+   * 只有当音高逼近上下边缘时才平移一次，把它放回距边缘 FOLLOW_ROWS 行的位置。
+   * 只平移不缩放，行高与音名字号恒定。
+   */
+  private updateViewport(pitch: number): void {
+    // 用户手动定位过视口时先不抢，除非唱出了画面。
+    const inView: boolean = pitch <= this.viewTop - 1 && pitch >= this.viewTop - VIEW_ROWS + 1;
+    if (this.manualHold && inView) {
+      return;
+    }
+    this.manualHold = false;
+
+    const base: number = this.viewTarget;
+    if (pitch > base - EDGE_ROWS) {
+      // 逼近上边缘：整体上移，让当前音落回距顶部 FOLLOW_ROWS 行处。
+      this.viewTarget = this.clampViewTop(pitch + FOLLOW_ROWS);
+    } else if (pitch < base - VIEW_ROWS + EDGE_ROWS) {
+      // 逼近下边缘：整体下移，让当前音落回距底部 FOLLOW_ROWS 行处。
+      this.viewTarget = this.clampViewTop(pitch + VIEW_ROWS - FOLLOW_ROWS);
+    }
+  }
+
+  /** 视口顶部的允许范围：上方不超过 E5，下方最多把 E2 露在最底。 */
+  private clampViewTop(top: number): number {
+    const minTop: number = BOTTOM_MIDI + VIEW_ROWS - 0.5;
+    const maxTop: number = DEFAULT_VIEW_TOP;
+    if (top < minTop) {
+      return minTop;
+    }
+    return top > maxTop ? maxTop : top;
+  }
+
+  private medianOf(values: number[]): number {
+    const sorted: number[] = values.slice();
+    sorted.sort((a: number, b: number) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
   }
 
   private applyReading(reading: PitchReading): void {
@@ -249,138 +358,197 @@ struct Index {
 
   private markSilent(): void {
     this.clearReading();
-    this.pushPoint(0, false);
+    this.pushPoint(0, 0, false);
   }
 
-  /**
-   * 无有效音高：音名、音分、音准显示「--」，指针回到正中；黄色基准框保持不动。
-   */
+  /** 无有效音高：音名、音分、音准显示「--」，指针回到正中。 */
   private clearReading(): void {
     this.noteLabel = '--';
     this.centsLabel = '--';
     this.accuracyText = '--';
     this.pointerRatio = 0.5;
-    this.updateMeters();
   }
 
-  private pushPoint(midi: number, valid: boolean): void {
+  private pushPoint(midi: number, noteMidi: number, valid: boolean): void {
     const now: number = Date.now();
+    const last: CurvePoint | undefined = this.points.length > 0 ? this.points[this.points.length - 1] : undefined;
+    if (!valid && (last === undefined || !last.valid)) {
+      // 静音只打一个断点即可，避免用无效点淹没时间轴。
+      return;
+    }
     const point = new CurvePoint();
     point.time = now;
     point.midi = midi;
+    point.noteMidi = noteMidi;
     point.valid = valid;
     this.points.push(point);
-    this.lastActiveMs = now;
+    if (valid) {
+      this.lastActiveMs = now;
+    }
 
-    const cutoff: number = now - WINDOW_MS - 1000;
+    const cutoff: number = now - WINDOW_MS - 2000;
     while (this.points.length > 0 && this.points[0].time < cutoff) {
       this.points.shift();
     }
-    this.updateMeters();
-  }
-
-  private updateMeters(): void {
-    const offset: number = (this.pointerRatio - 0.5) * this.trackWidth;
-    // 最小保留 1vp，保证零偏移时度量元素仍然存在且可被识别。
-    this.pointerRightWidth = offset > 0 ? offset + 1 : 1;
-    this.pointerLeftWidth = offset < 0 ? -offset + 1 : 1;
-    const meter: number = this.points.length * 2 + 1;
-    this.curveMeterWidth = meter > 180 ? 180 : meter;
   }
 
   // ---------------------------------------------------------------- 绘制
 
-  private scaleTop(midi: number): number {
-    const ratio: number = (TOP_MIDI - midi) / (TOP_MIDI - BOTTOM_MIDI);
-    return ratio * this.chartHeight - 7;
+  private nowMs(): number {
+    return this.isRecording ? Date.now() : this.frozenTime;
   }
 
-  private pointerOffsetX(): number {
-    return (this.pointerRatio - 0.5) * this.trackWidth;
+  /**
+   * 把时间换算成绘图区横坐标：最新时刻落在播放头，最早时刻落在音名标牌右侧，
+   * 保证曲线与参考块不会压到左侧音名列。
+   * 注意：ArkUI Canvas 的绘制单位是 vp，不可再乘设备密度。
+   */
+  private timeToX(time: number, plotLeft: number, width: number): number {
+    const playheadX: number = width * PLAYHEAD_RATIO;
+    const span: number = playheadX - plotLeft;
+    const age: number = this.nowMs() - time;
+    const x: number = playheadX - (age / WINDOW_MS) * span;
+    if (x < plotLeft) {
+      return plotLeft;
+    }
+    return x > playheadX ? playheadX : x;
+  }
+
+  /** 将连续相同目标音的采样点合并为一段参考块。 */
+  private buildBands(): Band[] {
+    const bands: Band[] = [];
+    let current: Band | undefined = undefined;
+    for (let i = 0; i < this.points.length; i++) {
+      const point: CurvePoint = this.points[i];
+      if (!point.valid) {
+        if (current !== undefined) {
+          bands.push(current);
+          current = undefined;
+        }
+        continue;
+      }
+      if (current === undefined || current.noteMidi !== point.noteMidi) {
+        if (current !== undefined) {
+          bands.push(current);
+        }
+        const band = new Band();
+        band.noteMidi = point.noteMidi;
+        band.startTime = point.time;
+        band.endTime = point.time;
+        current = band;
+      } else {
+        current.endTime = point.time;
+      }
+    }
+    if (current !== undefined) {
+      bands.push(current);
+    }
+    return bands;
   }
 
   private drawChart(): void {
     if (!this.canvasReady) {
       return;
     }
-    const widthVp: number = this.chartWidth;
-    const heightVp: number = this.chartHeight;
-    if (widthVp <= 0 || heightVp <= 0) {
+    const width: number = this.chartWidth;
+    const height: number = this.chartHeight;
+    if (width <= 0 || height <= 0) {
       return;
     }
     const ctx = this.ctx;
-    // 1vp 对应的物理像素数，Canvas 绘制统一使用像素单位。
-    const unit: number = this.getUIContext().vp2px(1);
-    const w: number = widthVp * unit;
-    const h: number = heightVp * unit;
-    const rowHeight: number = h / (TOP_MIDI - BOTTOM_MIDI);
+    const rowHeight: number = height / VIEW_ROWS;
+    const viewTop: number = this.viewTop;
+    // 标牌宽度随行高走（原型约为行高的 2.3 倍），保证放大字号后文字不贴边。
+    const chipWidth: number = Math.min(Math.max(rowHeight * 2.35, 42), 76);
+    const playheadX: number = width * PLAYHEAD_RATIO;
+    const nowMs: number = this.nowMs();
+    // 视口内可见的音（含被裁切的半行）。
+    const firstMidi: number = Math.min(TOP_MIDI, Math.ceil(viewTop - 0.5));
+    const lastMidi: number = Math.max(BOTTOM_MIDI, Math.floor(viewTop - VIEW_ROWS + 0.5));
 
-    ctx.clearRect(0, 0, w, h);
+    ctx.clearRect(0, 0, width, height);
 
-    // 浅灰横向网格线，与左侧刻度音名一一对齐。
-    ctx.strokeStyle = '#4F4F4F';
-    ctx.lineWidth = unit;
-    for (let i = 0; i < SCALE_MIDIS.length; i++) {
-      const y: number = (TOP_MIDI - SCALE_MIDIS[i]) * rowHeight;
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
+    // 1. 卷帘底色：白键行浅、黑键行深，逐行交替。
+    for (let midi = firstMidi; midi >= lastMidi; midi--) {
+      const y: number = (viewTop - midi - 0.5) * rowHeight;
+      ctx.fillStyle = isNaturalNote(midi) ? COLOR_ROW_NATURAL : COLOR_ROW_SHARP;
+      ctx.fillRect(0, y, width, rowHeight + 0.4);
     }
 
-    // 黄色基准框：横向覆盖全宽，纵向以目标标准音为中心，上下各 25 音分。
-    const centerY: number = (TOP_MIDI - this.targetMidi) * rowHeight;
-    const bandHeight: number = Math.max(rowHeight * 0.5, unit * 10);
-    const top: number = centerY - bandHeight / 2;
-    ctx.fillStyle = 'rgba(255, 212, 0, 0.20)';
-    ctx.fillRect(0, top, w, bandHeight);
-    ctx.strokeStyle = '#FFD400';
-    ctx.lineWidth = unit * 2;
-    ctx.strokeRect(unit, top, w - unit * 2, bandHeight);
+    // 2. 左侧音名标牌：浅色底 + 深色字，只标注白键音（与原型一致）。
+    // 注意：Canvas 的 ctx.font 字号单位是 px（物理像素），而坐标与线宽是 vp，
+    // 因此字号必须显式乘一次设备密度，否则字会小到看不清（实测差距正好是 density 倍）。
+    const chipGap: number = Math.max(1, rowHeight * 0.05);
+    const noteFontVp: number = Math.max(11, Math.min(rowHeight * 0.84, 26));
+    const noteFontPx: number = this.getUIContext().vp2px(noteFontVp);
+    ctx.font = `${noteFontPx}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let midi = firstMidi; midi >= lastMidi; midi--) {
+      if (!isNaturalNote(midi)) {
+        continue;
+      }
+      const y: number = (viewTop - midi - 0.5) * rowHeight;
+      ctx.fillStyle = COLOR_CHIP_BG;
+      ctx.fillRect(0, y + chipGap, chipWidth, rowHeight - chipGap * 2);
+      ctx.fillStyle = COLOR_CHIP_TEXT;
+      ctx.fillText(midiToNoteName(midi), chipWidth / 2, y + rowHeight / 2 + 0.4);
+    }
 
-    // 音高曲线：先白色描边，再橙色主线，保证在黄色框内外都清晰可见。
-    const nowMs: number = this.isRecording ? Date.now() : this.frozenTime;
-    this.drawLayer(w, rowHeight, nowMs, '#FFFFFF', unit * 5, unit * 3.2);
-    this.drawLayer(w, rowHeight, nowMs, '#FF8000', unit * 2.6, unit * 1.8);
-  }
+    // 3. 橘色参考块：目标标准音所在的整行，横向覆盖该音持续的时长。
+    const bands: Band[] = this.buildBands();
+    if (bands.length === 0) {
+      // 尚未采集到音高时，给出当前目标音的参考区间，便于对照。
+      ctx.globalAlpha = 0.45;
+      ctx.fillStyle = COLOR_BAND;
+      ctx.fillRect(chipWidth, (viewTop - this.targetMidi - 0.5) * rowHeight,
+        playheadX - chipWidth, rowHeight);
+      ctx.globalAlpha = 1;
+    } else {
+      for (let i = 0; i < bands.length; i++) {
+        const band: Band = bands[i];
+        const startX: number = this.timeToX(band.startTime, chipWidth, width);
+        const endX: number = this.timeToX(band.endTime, chipWidth, width);
+        if (endX <= chipWidth || startX >= playheadX) {
+          continue;
+        }
+        const left: number = Math.max(chipWidth, startX - 0.6);
+        ctx.fillStyle = COLOR_BAND;
+        ctx.fillRect(left, (viewTop - band.noteMidi - 0.5) * rowHeight,
+          Math.max(endX - left, 1.6), rowHeight);
+      }
+    }
 
-  private drawLayer(w: number, rowHeight: number, nowMs: number, color: string,
-    lineWidthPx: number, dotRadiusPx: number): void {
-    const ctx = this.ctx;
-    ctx.strokeStyle = color;
-    ctx.fillStyle = color;
-    ctx.lineWidth = lineWidthPx;
+    // 4. 人声音高曲线：白色描边，逐点连成折线，静音处断开。
+    ctx.strokeStyle = COLOR_CURVE;
+    ctx.lineWidth = Math.max(1.6, rowHeight * 0.085);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-
-    let hasPrev: boolean = false;
-    let prevX: number = 0;
-    let prevY: number = 0;
+    ctx.beginPath();
+    let drawing: boolean = false;
     for (let i = 0; i < this.points.length; i++) {
       const point: CurvePoint = this.points[i];
-      const age: number = nowMs - point.time;
-      if (age > WINDOW_MS) {
+      if (nowMs - point.time > WINDOW_MS) {
         continue;
       }
-      const x: number = w - (age / WINDOW_MS) * w;
       if (!point.valid) {
-        hasPrev = false;
+        drawing = false;
         continue;
       }
-      const y: number = (TOP_MIDI - point.midi) * rowHeight;
-      if (hasPrev) {
-        ctx.beginPath();
-        ctx.moveTo(prevX, prevY);
+      const x: number = this.timeToX(point.time, chipWidth, width);
+      const y: number = (viewTop - point.midi) * rowHeight;
+      if (drawing) {
         ctx.lineTo(x, y);
-        ctx.stroke();
+      } else {
+        ctx.moveTo(x, y);
+        drawing = true;
       }
-      ctx.beginPath();
-      ctx.arc(x, y, dotRadiusPx, 0, Math.PI * 2);
-      ctx.fill();
-      prevX = x;
-      prevY = y;
-      hasPrev = true;
     }
+    ctx.stroke();
+
+    // 5. 播放头竖线。
+    ctx.fillStyle = COLOR_PLAYHEAD;
+    ctx.fillRect(playheadX - 0.6, 0, 1.2, height);
   }
 
   // ---------------------------------------------------------------- 界面
@@ -388,152 +556,136 @@ struct Index {
   build() {
     Column() {
       this.buildIndicator()
-      this.buildChart()
+      this.buildRoll()
       this.buildFooter()
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#121212')
-    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .backgroundColor(COLOR_PAGE)
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
   }
 
   @Builder
   buildIndicator() {
     Column() {
-      Row() {
-        Text('-50C')
-          .fontSize(12)
-          .fontColor('#D0D0D0')
-          .id('cents_minus_label')
-        Stack({ alignContent: Alignment.Center }) {
-          Row()
-            .width('100%')
-            .height(2)
-            .backgroundColor('#5A5A5A')
-          Row()
-            .width(this.pointerRightWidth)
-            .height(1)
-            .backgroundColor('#1C1C1C')
-            .position({ x: 0, y: 0 })
-            .id('pointer_right_meter')
-            .hitTestBehavior(HitTestMode.None)
-          Row()
-            .width(this.pointerLeftWidth)
-            .height(1)
-            .backgroundColor('#1C1C1C')
-            .position({ x: 0, y: 0 })
-            .id('pointer_left_meter')
-            .hitTestBehavior(HitTestMode.None)
-          Row() {
-            Column()
-              .width(10)
-              .height(18)
-              .backgroundColor('#FFFFFF')
-              .borderRadius(3)
-              .id('cents_pointer')
-          }
-          .width('100%')
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .translate({ x: this.pointerOffsetX(), y: 0 })
+      // 音名居中大字，两侧标出 ±50 音分端点（与原型同一行）。
+      Stack({ alignContent: Alignment.Center }) {
+        Row() {
+          Text('-50c')
+            .fontSize(11)
+            .fontColor(COLOR_TEXT_DIM)
+            .id('cents_minus_label')
+          Blank()
+          Text('+50c')
+            .fontSize(11)
+            .fontColor(COLOR_TEXT_DIM)
+            .id('cents_plus_label')
         }
-        .layoutWeight(1)
-        .height(24)
-        .onAreaChange((oldArea: Area, newArea: Area) => {
-          const width: number = newArea.width as number;
-          if (width > 0 && Math.abs(width - this.trackWidth) > 0.5) {
-            this.trackWidth = width;
-            this.updateMeters();
-          }
-        })
-        Text('+50C')
-          .fontSize(12)
-          .fontColor('#D0D0D0')
-          .id('cents_plus_label')
-      }
-      .width('100%')
+        .width('100%')
 
-      Row() {
         Text(this.noteLabel)
           .id('note_label')
-          .fontSize(22)
+          .fontSize(24)
           .fontWeight(FontWeight.Bold)
           .fontColor('#FFFFFF')
-          .width(96)
-          .textAlign(TextAlign.Center)
+          .letterSpacing(0.5)
+      }
+      .width('100%')
+      .height(30)
+
+      // 音分指针：白色滑条在 ±50 音分之间移动。
+      Stack({ alignContent: Alignment.Center }) {
+        Row()
+          .width('100%')
+          .height(1)
+          .backgroundColor(COLOR_TRACK)
+        Row() {
+          Column()
+            .width(9)
+            .height(16)
+            .backgroundColor('#FFFFFF')
+            .borderRadius(3)
+            .id('cents_pointer')
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .translate({ x: (this.pointerRatio - 0.5) * Math.max(this.trackWidth - 9, 0), y: 0 })
+      }
+      .width('100%')
+      .height(20)
+      .margin({ top: 2 })
+      .onAreaChange((oldArea: Area, newArea: Area) => {
+        const width: number = newArea.width as number;
+        if (width > 0 && Math.abs(width - this.trackWidth) > 0.5) {
+          this.trackWidth = width;
+        }
+      })
+
+      Row() {
         Text(this.centsLabel)
           .id('cents_label')
-          .fontSize(15)
-          .fontColor('#FFB74D')
-          .width(56)
-          .textAlign(TextAlign.Center)
+          .fontSize(12)
+          .fontColor(COLOR_ACCENT)
         Text(this.accuracyText)
           .id('accuracy_label')
-          .fontSize(15)
-          .fontColor('#FFD400')
-          .width(56)
-          .textAlign(TextAlign.Center)
+          .fontSize(12)
+          .fontColor(COLOR_TEXT_DIM)
+          .margin({ left: 8 })
       }
       .width('100%')
       .justifyContent(FlexAlign.Center)
-      .margin({ top: 4 })
+      .margin({ top: 2 })
+      .height(16)
     }
     .width('100%')
-    .padding(10)
-    .backgroundColor('#1C1C1C')
-    .borderRadius(12)
+    .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+    .backgroundColor(COLOR_PANEL)
+    .borderRadius(14)
   }
 
   @Builder
-  buildChart() {
-    Row() {
-      Stack({ alignContent: Alignment.TopStart }) {
-        ForEach(SCALE_MIDIS, (midi: number) => {
-          Text(midiToNoteName(midi))
-            .fontSize(11)
-            .fontColor('#B0B0B0')
-            .width('100%')
-            .textAlign(TextAlign.Center)
-            .position({ x: 0, y: this.scaleTop(midi) })
-        }, (midi: number) => midi.toString())
-      }
-      .width(46)
-      .height('100%')
-
-      Stack({ alignContent: Alignment.TopStart }) {
-        Canvas(this.ctx)
-          .width('100%')
-          .height('100%')
-          .onReady(() => {
-            this.canvasReady = true;
-            this.needsRedraw = true;
-            this.drawChart();
-          })
-          .onAreaChange((oldArea: Area, newArea: Area) => {
-            const width: number = newArea.width as number;
-            const height: number = newArea.height as number;
-            if (width > 0) {
-              this.chartWidth = width;
-            }
-            if (height > 0) {
-              this.chartHeight = height;
-            }
-            this.needsRedraw = true;
-          })
-        Row()
-          .width(this.curveMeterWidth)
-          .height(1)
-          .backgroundColor('#121212')
-          .position({ x: 0, y: 0 })
-          .id('curve_meter')
-          .hitTestBehavior(HitTestMode.None)
-      }
-      .layoutWeight(1)
-      .height('100%')
+  buildRoll() {
+    Column() {
+      Canvas(this.ctx)
+        .width('100%')
+        .height('100%')
+        .onReady(() => {
+          this.canvasReady = true;
+          this.needsRedraw = true;
+          this.drawChart();
+        })
+        .onAreaChange((oldArea: Area, newArea: Area) => {
+          const width: number = newArea.width as number;
+          const height: number = newArea.height as number;
+          if (width > 0) {
+            this.chartWidth = width;
+          }
+          if (height > 0) {
+            this.chartHeight = height;
+          }
+          this.needsRedraw = true;
+        })
+        // 手指上下拖动卷帘：向下拖看高音、向上拖看低音。
+        .gesture(
+          PanGesture({ fingers: 1, direction: PanDirection.Vertical, distance: 1 })
+            .onActionStart(() => {
+              this.dragBaseTop = this.viewTop;
+              this.manualHold = true;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              const rowHeight: number = this.chartHeight > 0 ? this.chartHeight / VIEW_ROWS : 1;
+              this.viewTop = this.clampViewTop(this.dragBaseTop + event.offsetY / rowHeight);
+              this.viewTarget = this.viewTop;
+              this.manualHold = true;
+              this.needsRedraw = true;
+            })
+        )
     }
     .width('100%')
     .layoutWeight(1)
     .margin({ top: 10 })
+    .clip(true)
   }
 
   @Builder
@@ -541,37 +693,38 @@ struct Index {
     Column() {
       Text(this.statusText)
         .id('status_label')
-        .fontSize(13)
-        .fontColor('#BDBDBD')
+        .fontSize(12)
+        .fontColor(COLOR_TEXT_DIM)
         .height(18)
         .textAlign(TextAlign.Center)
       Row() {
         Button('开始识别')
           .id('start_btn')
           .fontSize(15)
-          .height(42)
+          .fontWeight(FontWeight.Medium)
+          .height(44)
           .layoutWeight(1)
           .enabled(!this.isRecording)
-          .backgroundColor(this.isRecording ? '#3A3A3A' : '#FF8000')
-          .fontColor(this.isRecording ? '#7A7A7A' : '#FFFFFF')
+          .backgroundColor(this.isRecording ? '#26292E' : COLOR_ACCENT)
+          .fontColor(this.isRecording ? '#6B7076' : '#FFFFFF')
           .onClick(() => {
             this.onStartClick();
           })
         Button('停止识别')
           .id('stop_btn')
           .fontSize(15)
-          .height(42)
+          .height(44)
           .layoutWeight(1)
           .margin({ left: 12 })
           .enabled(this.isRecording)
-          .backgroundColor(this.isRecording ? '#2E2E2E' : '#262626')
-          .fontColor(this.isRecording ? '#FFFFFF' : '#6E6E6E')
+          .backgroundColor(this.isRecording ? '#2E3339' : '#1A1D21')
+          .fontColor(this.isRecording ? '#FFFFFF' : '#5C6167')
           .onClick(() => {
             this.onStopClick();
           })
       }
       .width('100%')
-      .margin({ top: 6 })
+      .margin({ top: 4 })
     }
     .width('100%')
     .margin({ top: 8 })

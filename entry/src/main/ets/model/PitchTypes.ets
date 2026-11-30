@@ -15,7 +15,7 @@
 
 /**
  * 音高检测的公共常量与音名换算工具。
- * 音高坐标统一使用 MIDI 浮点音高：A4 = 69, A2 = 45, E5 = 76。
+ * 音高坐标统一使用 MIDI 浮点音高：A4 = 69, A2 = 45, E5 = 76, E2 = 40。
  */
 
 export const SAMPLE_RATE: number = 16000;
@@ -23,19 +23,31 @@ export const FRAME_SIZE: number = 1024;
 export const HOP_SIZE: number = 512;
 export const MAX_QUEUE: number = 32000;
 
-/** 音域上限 E5 与下限 A2 的 MIDI 编号。 */
+/** 可识别音域：上限 E5（76），下限 E2（40，约 82Hz，与自相关 lag 上限一致）。 */
 export const TOP_MIDI: number = 76;
-export const BOTTOM_MIDI: number = 45;
+export const BOTTOM_MIDI: number = 40;
+/** 默认视口顶部的 MIDI 边界（E5 行上沿），初始不显示黑键下方以外的行。 */
+export const DEFAULT_VIEW_TOP: number = TOP_MIDI + 0.5;
 
 /** 准音容差（音分）。 */
 export const CENTS_TOLERANCE: number = 25;
-/** 曲线时间窗口（毫秒）。 */
-export const WINDOW_MS: number = 10000;
-
-/** 左侧刻度音名（自上而下），与网格线一一对应。 */
-export const SCALE_MIDIS: number[] = [76, 74, 72, 71, 69, 67, 65, 64, 62, 60, 59, 57, 55, 53, 52, 50, 48, 47, 45];
+/** 曲线时间窗口（毫秒）：窗口越短曲线左移越快。 */
+export const WINDOW_MS: number = 6000;
+/**
+ * 视口可见的半音行数。人声音域有限，视口只保留 22 行（约 1.8 个八度），
+ * 单行更高、音名更大；唱到视口外的低音时由视口平移跟随，而不是压缩行高。
+ */
+export const VIEW_ROWS: number = 22;
 
 const PITCH_CLASS_LABELS: string[] = ['C', 'C#/Db', 'D', 'D#/Eb', 'E', 'F', 'F#/Gb', 'G', 'G#/Ab', 'A', 'A#/Bb', 'B'];
+const NATURAL_PITCH_CLASSES: number[] = [0, 2, 4, 5, 7, 9, 11];
+
+/** 是否白键音（C D E F G A B），用于行底色交替与音名标牌。 */
+export function isNaturalNote(midi: number): boolean {
+  const rounded: number = Math.round(midi);
+  const pc: number = ((rounded % 12) + 12) % 12;
+  return NATURAL_PITCH_CLASSES.indexOf(pc) >= 0;
+}
 
 export enum AccuracyState {
   NONE = 0,
