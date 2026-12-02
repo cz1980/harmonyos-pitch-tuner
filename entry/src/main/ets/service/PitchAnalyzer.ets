@@ -16,6 +16,15 @@
 import { SAMPLE_RATE } from '../model/PitchTypes';
 
 /**
+ * 基频搜索范围（Hz）。
+ * 下限 80Hz 覆盖低音 E2；上限取 1300Hz 而不是 1000Hz——若把上限压在 1000Hz，
+ * 1000Hz 附近的正周期峰值会落在搜索起点以内，算法退而取 2 倍周期，
+ * 表现为 B5 及以上整体低八度（实测 -1200 音分）。留出余量后 C6 仍准确。
+ */
+const MIN_FREQ_HZ: number = 80;
+const MAX_FREQ_HZ: number = 1300;
+
+/**
  * 基于归一化自相关的基频估计。
  * 只处理单声道 16bit PCM；解析失败返回 -1 表示无有效音高。
  */
@@ -26,8 +35,8 @@ export class PitchAnalyzer {
   private minCorrelation: number = 0.55;
 
   constructor() {
-    this.minLag = Math.floor(SAMPLE_RATE / 1000);
-    this.maxLag = Math.floor(SAMPLE_RATE / 80);
+    this.minLag = Math.floor(SAMPLE_RATE / MAX_FREQ_HZ);
+    this.maxLag = Math.floor(SAMPLE_RATE / MIN_FREQ_HZ);
   }
 
   public detect(pcm: Int16Array): number {
@@ -111,7 +120,7 @@ export class PitchAnalyzer {
     }
 
     const freq: number = SAMPLE_RATE / refinedLag;
-    if (freq < 80 || freq > 1000) {
+    if (freq < MIN_FREQ_HZ || freq > MAX_FREQ_HZ) {
       return -1;
     }
     return freq;

@@ -15,7 +15,7 @@
 
 /**
  * 音高检测的公共常量与音名换算工具。
- * 音高坐标统一使用 MIDI 浮点音高：A4 = 69, A2 = 45, E5 = 76, E2 = 40。
+ * 音高坐标统一使用 MIDI 浮点音高：A4 = 69, E2 = 40, C6 = 84。
  */
 
 export const SAMPLE_RATE: number = 16000;
@@ -23,8 +23,11 @@ export const FRAME_SIZE: number = 1024;
 export const HOP_SIZE: number = 512;
 export const MAX_QUEUE: number = 32000;
 
-/** 可识别音域：上限 E5（76），下限 E2（40，约 82Hz，与自相关 lag 上限一致）。 */
-export const TOP_MIDI: number = 76;
+/**
+ * 可识别音域：上限 C6（84，女高音高音 C），下限 E2（40，约 82Hz）。
+ * 上限受自相关搜索范围约束，见 PitchAnalyzer 的 MAX_FREQ_HZ（1300Hz）。
+ */
+export const TOP_MIDI: number = 84;
 export const BOTTOM_MIDI: number = 40;
 
 /** 准音容差（音分）。 */
@@ -120,7 +123,7 @@ export function emptyReading(): PitchReading {
 }
 
 /**
- * 由浮点音高得到读数；超出 A2~E5 音域时返回无效读数。
+ * 由浮点音高得到读数；超出 E2~C6 音域时返回无效读数。
  */
 export function readingFromMidi(midiFloat: number): PitchReading {
   const reading = new PitchReading();

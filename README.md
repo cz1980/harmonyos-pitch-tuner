@@ -105,9 +105,9 @@ entry/src/main/ets/
 | 参数 | 位置 | 说明 |
 | --- | --- | --- |
 | `SAMPLE_RATE` / `FRAME_SIZE` / `HOP_SIZE` | `PitchTypes.ets` | 16000 Hz / 1024 / 512，约 32 ms 一帧 |
-| `TOP_MIDI` / `BOTTOM_MIDI` | `PitchTypes.ets` | 音域上下限，默认 E5 (76) 与 E2 (40) |
+| `TOP_MIDI` / `BOTTOM_MIDI` | `PitchTypes.ets` | 音域上下限，默认 C6 (84) 与 E2 (40) |
 | `CENTS_TOLERANCE` | `PitchTypes.ets` | 判定「准」的容差，默认 ±25 音分 |
-| `minLag` / `maxLag` | `PitchAnalyzer.ets` | 决定可识别频率范围 |
+| `MIN_FREQ_HZ` / `MAX_FREQ_HZ` | `PitchAnalyzer.ets` | 基频搜索范围，默认 80–1300 Hz |
 | `minRms` / `minCorrelation` | `PitchAnalyzer.ets` | 灵敏度与抗噪权衡，环境嘈杂时可上调相关度门限 |
 | `BAND_CELLS` / `BAND_CELL_DEG` | `Index.ets` | 八度弧的格数与单格角度 |
 | `radius` 系数 | `Index.ets` | 表盘尺寸占可用区域的比例 |
@@ -115,7 +115,7 @@ entry/src/main/ets/
 ## 已知限制
 
 - **单音检测**：自相关法适用于单一音高，和弦、强混响或高噪声环境下可信度会下降。
-- **音域限制**：只覆盖 E2–E5，超出范围不显示读数（可改 `TOP_MIDI` / `BOTTOM_MIDI` 扩展）。
+- **音域限制**：覆盖 E2–C6，超出范围不显示读数（可改 `TOP_MIDI` / `BOTTOM_MIDI` 与 `MAX_FREQ_HZ` 一起扩展）。
 - **无历史记录**：按需求移除了录制、导出等附属功能，不保存任何演唱数据。
 
 ## 许可证
