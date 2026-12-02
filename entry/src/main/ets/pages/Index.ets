@@ -63,6 +63,16 @@ const BAND_CENTER_DEG: number = 90;
 
 /** 电平条格数。 */
 const METER_BARS: number = 14;
+/**
+ * 音名判定的中值滤波窗口（帧）。每帧约 32 ms，7 帧≈225 ms，
+ * 用来压掉换音边界上来回跳一个半音的抖动。
+ */
+const NOTE_MEDIAN: number = 7;
+/**
+ * 指针平滑系数。按 32 ms 一帧计，时间常数 τ≈97 ms；叠加中值窗口后，
+ * 单个半音的跳变约 300 ms 到位。之前取 0.42（约 190 ms 到位）跟得太快，看着像在抖。
+ */
+const NEEDLE_ALPHA: number = 0.28;
 /** 顶部区块高度（vp）。 */
 const HEADER_H: number = 186;
 
@@ -262,13 +272,15 @@ struct Index {
       return;
     }
 
-    // 中值滤波稳定音名判定，指数平滑稳定指针走向。
+    // 中值滤波稳定音名判定，指数平滑稳定指针走向；指针跟随中值结果，避免被单帧野值带偏。
     this.recentMidi.push(rawMidi);
-    if (this.recentMidi.length > 5) {
+    if (this.recentMidi.length > NOTE_MEDIAN) {
       this.recentMidi.shift();
     }
     const stableMidi: number = this.medianOf(this.recentMidi);
-    this.smoothed = this.hasSmoothed ? this.smoothed * 0.58 + rawMidi * 0.42 : rawMidi;
+    this.smoothed = this.hasSmoothed
+      ? this.smoothed * (1 - NEEDLE_ALPHA) + stableMidi * NEEDLE_ALPHA
+      : stableMidi;
     this.hasSmoothed = true;
 
     const reading: PitchReading = readingFromMidi(this.smoothed);
